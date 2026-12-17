@@ -1,0 +1,16 @@
+node_modules
+dist
+*.log
+server/data.db
+
+# Unity-generated (not source)
+unity-client/Library/
+unity-client/Temp/
+unity-client/Obj/
+unity-client/Build/
+unity-client/Builds/
+unity-client/Logs/
+unity-client/UserSettings/
+unity-client/MemoryCaptures/
+unity-client/*.csproj
+unity-client/*.sln
