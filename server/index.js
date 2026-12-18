@@ -127,6 +127,47 @@ app.get("/houses", (req, res) => {
 
 const players = {};
 
+// --- cave events: treasure chest, mining nodes, co-op plates (all in-memory, same durability as
+// player positions — a restart just resets cooldowns/claims, no persistence needed for these) ---
+
+// Reuses the existing floor-furniture catalog (ITEM_TYPES in client/src/House.jsx) instead of
+// inventing new item types/3D assets just for cave loot — the reward is framed as a themed find
+// ("동굴 보물"/"수정") in the client's toast, but mechanically it's just one of these.
+const CAVE_REWARD_POOL = ["sofa", "bed", "table", "shelf", "plant", "lamp"];
+const todayKey = () => new Date().toISOString().slice(0, 10);
+
+function grantCaveReward(nickname) {
+  const itemType = CAVE_REWARD_POOL[Math.floor(Math.random() * CAVE_REWARD_POOL.length)];
+  const house = db.prepare("SELECT id, items FROM houses WHERE nickname = ? ORDER BY id LIMIT 1").get(nickname);
+  if (!house) return { itemType, stored: false };
+  const items = JSON.parse(house.items);
+  items.push({ id: `cave-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`, kind: "floor", type: itemType, x: 0, z: 0, rotY: 0 });
+  db.prepare("UPDATE houses SET items = ?, updated_at = ? WHERE id = ?").run(JSON.stringify(items), Date.now(), house.id);
+  return { itemType, stored: true, houseId: house.id };
+}
+
+const chestClaims = {}; // `${chestId}:${date}` -> true, resets daily per chest (reward goes to the pair, not an individual)
+const mineNodeReadyAt = {}; // nodeId -> timestamp; shared across all players (a resource node, not per-player)
+const MINE_COOLDOWN_MS = 5 * 60 * 1000;
+const GATE_OPEN_MS = 60 * 1000; // how long the ward stays open before auto-closing
+const COOP_COOLDOWN_MS = GATE_OPEN_MS; // re-triggerable again right as it closes, not a long wait on top
+let coopReadyAt = 0; // global — only one co-op payout can happen at a time, server-side, regardless of how many clients fire the event
+
+// --- chest -> jigsaw puzzle gate: opening a chest no longer pays out directly. It instead starts
+// (or resumes) a 2-player jigsaw puzzle hosted on the separately-deployed jigsaw-puzzle Worker,
+// paired to whichever two nicknames most recently worked the cave's co-op button together. The
+// chest only actually grants its reward once that puzzle session reports back solved.
+const PUZZLE_API = process.env.PUZZLE_API_BASE || "https://jigsaw-puzzle-api.kimjiwoo8684.workers.dev";
+const caveParties = {}; // caveId -> { nicknames: [a, b], ts } — set by the co-op button, read by the chest
+const puzzleRooms = {}; // chestId -> { roomId, imageId, nicknames }, cleared once solved
+
+async function pickRandomPuzzleImage() {
+  const res = await fetch(`${PUZZLE_API}/api/images`);
+  const images = await res.json();
+  if (!images.length) return null;
+  return images[Math.floor(Math.random() * images.length)].id;
+}
+
 io.on("connection", (socket) => {
   socket.on("join", ({ nickname, appearance }) => {
     players[socket.id] = { id: socket.id, nickname, appearance, x: 0, y: 0, z: 0, rotY: 0 };
@@ -181,10 +222,117 @@ io.on("connection", (socket) => {
     io.emit("house:removed", { id });
   });
 
-  socket.on("chat", (text) => {
+  socket.on("chat", (payload) => {
     const player = players[socket.id];
     if (!player) return;
-    io.emit("chat", { id: socket.id, nickname: player.nickname, text });
+    // Accepts either a plain string or { text, cave } — cave flags that the sender was standing
+    // inside a cave when they sent it, purely so other clients can render an "echo" style on it.
+    const text = typeof payload === "string" ? payload : payload?.text;
+    const cave = typeof payload === "object" && !!payload?.cave;
+    if (!text) return;
+    io.emit("chat", { id: socket.id, nickname: player.nickname, text, cave });
+  });
+
+  socket.on("cave:open-chest", async ({ chestId }) => {
+    const player = players[socket.id];
+    if (!player || !chestId) return;
+    const key = `${chestId}:${todayKey()}`;
+    console.log(`[chest] ${player.nickname} clicked ${chestId}`);
+    if (chestClaims[key]) {
+      console.log(`[chest] already claimed today (${key})`);
+      socket.emit("cave:reward", { chestId, already: true });
+      return;
+    }
+
+    let room = puzzleRooms[chestId];
+    if (!room) {
+      const caveId = chestId.replace(/-chest$/, "");
+      // TEMP (testing only — revert to the commented check below once done): skip requiring the
+      // co-op button party, just pair the chest-clicker with any other currently connected player.
+      const onlineNicknames = [...new Set(Object.values(players).map((p) => p.nickname))];
+      const party = caveParties[caveId] ?? (onlineNicknames.length >= 2 ? { nicknames: onlineNicknames.slice(0, 2) } : null);
+      // const party = caveParties[caveId];
+      console.log(`[chest] onlineNicknames=${JSON.stringify(onlineNicknames)} party=${JSON.stringify(party)}`);
+      if (!party) {
+        socket.emit("cave:puzzle-need-party", { chestId });
+        return;
+      }
+      try {
+        const imageId = await pickRandomPuzzleImage();
+        console.log(`[chest] picked imageId=${imageId}`);
+        if (!imageId) {
+          socket.emit("cave:puzzle-need-party", { chestId, noImages: true });
+          return;
+        }
+        room = { roomId: `${chestId}-${Date.now()}`, imageId, nicknames: party.nicknames };
+        puzzleRooms[chestId] = room;
+      } catch (err) {
+        console.error("[chest] pickRandomPuzzleImage failed:", err);
+        return;
+      }
+    }
+    console.log(`[chest] room=${JSON.stringify(room)}`);
+
+    for (const nickname of room.nicknames) {
+      const targetId = Object.keys(players).find((id) => players[id].nickname === nickname);
+      if (targetId) io.to(targetId).emit("cave:puzzle-start", { chestId, roomId: room.roomId, imageId: room.imageId });
+    }
+  });
+
+  // Fired by a client's embedded puzzle iframe once it sees the DO's "both-solved" broadcast —
+  // both of the pair's clients fire this, chestClaims[key] dedupes so the reward only lands once.
+  socket.on("cave:puzzle-solved", ({ chestId }) => {
+    const room = puzzleRooms[chestId];
+    if (!room) return;
+    const key = `${chestId}:${todayKey()}`;
+    if (chestClaims[key]) return;
+    chestClaims[key] = true;
+    delete puzzleRooms[chestId];
+    for (const nickname of room.nicknames) {
+      const result = grantCaveReward(nickname);
+      const targetId = Object.keys(players).find((id) => players[id].nickname === nickname);
+      if (targetId) io.to(targetId).emit("cave:reward", { chestId, ...result });
+    }
+    io.emit("chat", {
+      id: "system",
+      nickname: "동굴",
+      text: `${room.nicknames[0]}님과 ${room.nicknames[1]}님이 퍼즐을 완성하고 보물을 발견했습니다!`,
+    });
+  });
+
+  socket.on("cave:mine", ({ nodeId }) => {
+    const player = players[socket.id];
+    if (!player || !nodeId) return;
+    const now = Date.now();
+    if (mineNodeReadyAt[nodeId] && mineNodeReadyAt[nodeId] > now) {
+      socket.emit("cave:reward", { nodeId, already: true, readyAt: mineNodeReadyAt[nodeId] });
+      return;
+    }
+    mineNodeReadyAt[nodeId] = now + MINE_COOLDOWN_MS;
+    io.emit("cave:node-depleted", { nodeId, readyAt: mineNodeReadyAt[nodeId] });
+    socket.emit("cave:reward", { nodeId, ...grantCaveReward(player.nickname) });
+  });
+
+  // Fired by whichever client's local check first notices both plates are occupied by two
+  // different players — harmless if both clients fire it near-simultaneously, since only the
+  // first to arrive here is before coopReadyAt and actually pays out.
+  socket.on("cave:coop", ({ nicknames, gateId }) => {
+    const player = players[socket.id];
+    if (!player || !Array.isArray(nicknames) || nicknames.length !== 2) return;
+    const [a, b] = nicknames;
+    if (!a || !b || a === b) return;
+    const now = Date.now();
+    if (coopReadyAt > now) return;
+    coopReadyAt = now + COOP_COOLDOWN_MS;
+    if (gateId) caveParties[gateId.replace(/-gate$/, "")] = { nicknames: [a, b], ts: now };
+    for (const nickname of [a, b]) {
+      const result = grantCaveReward(nickname);
+      const targetId = Object.keys(players).find((id) => players[id].nickname === nickname);
+      if (targetId) io.to(targetId).emit("cave:reward", { coop: true, ...result });
+    }
+    if (gateId) io.emit("cave:gate-open", { gateId, closesAt: now + GATE_OPEN_MS });
+    io.emit("chat", { id: "system", nickname: "동굴", text: `${a}님과 ${b}님이 협동 장치를 작동시켜 결계를 열었습니다! (1분간 유지)` });
+    io.emit("cave:coop-result", { readyAt: coopReadyAt });
   });
 
   socket.on("disconnect", () => {

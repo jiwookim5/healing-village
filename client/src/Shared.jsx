@@ -8,8 +8,10 @@ import {
   JUMP_SPEED,
   GRAVITY,
   keys,
-  groundHeightAt,
+  effectiveGroundHeightAt,
   blockedByHouses,
+  blockedByCaveWalls,
+  blockedByClosedGate,
   localPlayerPos,
 } from "./world";
 
@@ -86,7 +88,7 @@ export function Me({ onMove, bounds, terrainMesh, appearance }) {
 
   useEffect(() => {
     if (terrainMesh) {
-      pos.current.y = groundHeightAt(terrainMesh, pos.current.x, pos.current.z);
+      pos.current.y = effectiveGroundHeightAt(terrainMesh, pos.current.x, pos.current.z);
       if (ref.current) ref.current.position.y = pos.current.y;
     }
   }, [terrainMesh]);
@@ -122,9 +124,13 @@ export function Me({ onMove, bounds, terrainMesh, appearance }) {
 
       // Simple axis-sliding collision: if the full move is blocked, try each axis alone so
       // walking into a house at an angle slides along its wall instead of just stopping dead.
-      if (blockedByHouses(nx, nz)) {
-        const xOnly = !blockedByHouses(nx, pos.current.z);
-        const zOnly = !blockedByHouses(pos.current.x, nz);
+      const blocked = (px, pz) =>
+        blockedByHouses(px, pz) ||
+        blockedByCaveWalls(px, pz) ||
+        blockedByClosedGate(pos.current.x, pos.current.z, px, pz);
+      if (blocked(nx, nz)) {
+        const xOnly = !blocked(nx, pos.current.z);
+        const zOnly = !blocked(pos.current.x, nz);
         if (xOnly) nz = pos.current.z;
         else if (zOnly) nx = pos.current.x;
         else {
@@ -141,7 +147,7 @@ export function Me({ onMove, bounds, terrainMesh, appearance }) {
 
     // Y is normally pinned to the ground every frame (terrain, or a house's stairs/platform);
     // a jump briefly overrides that with gravity-driven height until landing.
-    const groundY = groundHeightAt(terrainMesh, pos.current.x, pos.current.z);
+    const groundY = effectiveGroundHeightAt(terrainMesh, pos.current.x, pos.current.z);
     if (grounded.current && keys.space) {
       jumpVel.current = JUMP_SPEED;
       grounded.current = false;

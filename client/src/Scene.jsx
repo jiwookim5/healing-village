@@ -1,5 +1,5 @@
 import { Suspense, useEffect, useMemo, useRef, useState } from "react";
-import { Canvas, useFrame } from "@react-three/fiber";
+import { Canvas, useFrame, useThree } from "@react-three/fiber";
 import { OrbitControls, useGLTF, useAnimations } from "@react-three/drei";
 import * as THREE from "three";
 import { EffectComposer, Bloom, Vignette } from "@react-three/postprocessing";
@@ -12,10 +12,33 @@ import {
   walkableExtras,
   houseColliders,
   pushOutOfHouses,
+  findCaveViewpointAt,
+  caveCoopPlates,
 } from "./world";
+import CaveSystem from "./Cave";
+import PuzzleOverlay from "./PuzzleOverlay";
 import { socket } from "./socket";
 
 const lerp = (a, b, t) => a + (b - a) * t;
+
+// shortcut: plain mutable object (not React state) a debug HUD polls, so tuning the cave overview
+// viewpoint can be done by literally standing at the angle you want and reading off the numbers,
+// instead of guessing — remove once Cave.jsx's cave-east viewpoint is tuned to taste.
+const camDebug = { x: 0, y: 0, z: 0, yaw: 0, pitch: 0 };
+
+function CamDebugCapture() {
+  useFrame((state) => {
+    const cam = state.camera;
+    camDebug.x = cam.position.x;
+    camDebug.y = cam.position.y;
+    camDebug.z = cam.position.z;
+    const dir = new THREE.Vector3();
+    cam.getWorldDirection(dir);
+    camDebug.yaw = Math.atan2(dir.x, dir.z);
+    camDebug.pitch = Math.asin(dir.y);
+  });
+  return null;
+}
 
 // Only retarget OrbitControls to follow the player; let OrbitControls own
 // camera.position itself so it doesn't fight its own internal auto-update.
@@ -44,15 +67,108 @@ function CameraRig({ controlsRef }) {
   return null;
 }
 
-// Mounted after OrbitControls so its useFrame runs after controls.update(),
-// pinning the camera above the terrain surface it just recomputed.
-function CameraGroundClamp({ terrainMesh }) {
+const camCollisionRay = new THREE.Raycaster();
+
+// Mounted after OrbitControls so its useFrame runs after controls.update(). Plain height-based
+// clamping (the old CameraGroundClamp/CameraCaveClamp) only knows the terrain height directly
+// under the camera's (x, z) — it has no idea an overhang (a cliff lip, or this cave's own mouth)
+// might sit between the player and the camera, so orbiting up near one let the camera swing
+// straight through solid rock before snapping somewhere else entirely once the clamp caught up.
+// A raycast from the player toward the camera's desired spot is the standard 3rd-person "spring
+// arm" fix: whatever the orbit math wants, if the terrain itself is in the way the camera simply
+// can't get there, same as a real arm would be blocked. This also makes the cave interior "just
+// work" with no cave-specific camera code at all, since the cave is real terrain geometry now.
+function CameraTerrainCollision({ terrainMesh, controlsRef }) {
   useFrame((state) => {
     if (!terrainMesh) return;
+    const controls = controlsRef.current;
+    if (!controls) return;
     const cam = state.camera;
-    const minY = groundHeightAt(terrainMesh, cam.position.x, cam.position.z) + 0.3;
-    if (cam.position.y < minY) cam.position.y = minY;
+    const from = controls.target;
+    const offset = new THREE.Vector3().subVectors(cam.position, from);
+    const distance = offset.length();
+    if (distance < 0.0001) return;
+    const dir = offset.clone().normalize();
+    camCollisionRay.set(from, dir);
+    camCollisionRay.far = distance;
+    const hit = camCollisionRay.intersectObject(terrainMesh, true)[0];
+    if (hit && hit.distance < distance) {
+      const safe = Math.max(hit.distance - 0.4, 0.1);
+      cam.position.copy(from).addScaledVector(dir, safe);
+    }
   });
+  return null;
+}
+
+// A cave room small enough that the usual follow camera (CameraTerrainCollision above) spends
+// most of its time jammed up against the player's head, since every orbit angle hits a wall a
+// couple metres out. Instead of following, this pins the camera to one hand-placed spot that sees
+// the whole room (zone.viewpoint, set in Cave.jsx) and only lets the player look around from
+// there (drag to change yaw/pitch, not position) — so "which way is the room" is never in
+// question. Mounted after OrbitControls/the other clamps so it has the final say each frame.
+function CaveOverviewCamera({ viewpoint }) {
+  const { gl, camera } = useThree();
+  const yaw = useRef(0);
+  const pitch = useRef(0);
+  const dragging = useRef(false);
+  const last = useRef({ x: 0, y: 0 });
+  const targetPos = useMemo(() => new THREE.Vector3(...viewpoint.position), [viewpoint]);
+
+  useEffect(() => {
+    const [px, py, pz] = viewpoint.position;
+    const [lx, ly, lz] = viewpoint.lookAt;
+    const dx = lx - px, dy = ly - py, dz = lz - pz;
+    yaw.current = Math.atan2(dx, dz);
+    pitch.current = Math.atan2(dy, Math.hypot(dx, dz));
+  }, [viewpoint]);
+
+  useEffect(() => {
+    const el = gl.domElement;
+    const onDown = (e) => {
+      dragging.current = true;
+      last.current = { x: e.clientX, y: e.clientY };
+    };
+    const onUp = () => (dragging.current = false);
+    const onMove = (e) => {
+      if (!dragging.current) return;
+      const dx = e.clientX - last.current.x;
+      const dy = e.clientY - last.current.y;
+      last.current = { x: e.clientX, y: e.clientY };
+      yaw.current -= dx * 0.006;
+      pitch.current = Math.max(-1.3, Math.min(1.3, pitch.current - dy * 0.006));
+    };
+    el.addEventListener("pointerdown", onDown);
+    window.addEventListener("pointerup", onUp);
+    window.addEventListener("pointermove", onMove);
+    return () => {
+      el.removeEventListener("pointerdown", onDown);
+      window.removeEventListener("pointerup", onUp);
+      window.removeEventListener("pointermove", onMove);
+    };
+  }, [gl]);
+
+  // Wider FOV while this view is active ("zoom out") — restored on exit so the normal follow
+  // camera isn't affected (the Canvas's default fov is 60).
+  useEffect(() => {
+    camera.fov = 85;
+    camera.updateProjectionMatrix();
+    return () => {
+      camera.fov = 60;
+      camera.updateProjectionMatrix();
+    };
+  }, [camera]);
+
+  useFrame((state) => {
+    const cam = state.camera;
+    cam.position.lerp(targetPos, 0.15); // smooths the cut when first walking into the room
+    const dir = new THREE.Vector3(
+      Math.sin(yaw.current) * Math.cos(pitch.current),
+      Math.sin(pitch.current),
+      Math.cos(yaw.current) * Math.cos(pitch.current)
+    );
+    cam.lookAt(cam.position.clone().add(dir));
+  });
+
   return null;
 }
 
@@ -472,7 +588,7 @@ function Forest({ terrainMesh }) {
   ));
 }
 
-function World({ others, houses, onMove, appearance, onTerrain, placing, ghost, onGhostMove, onConfirmPlacement }) {
+function World({ others, houses, onMove, appearance, onTerrain, placing, ghost, onGhostMove, onConfirmPlacement, plateOccupancy }) {
   const { scene } = useGLTF("/models/terrain.glb");
   enableShadows(scene);
   const terrainMesh = scene.children.find((o) => o.isMesh) || scene;
@@ -494,6 +610,7 @@ function World({ others, houses, onMove, appearance, onTerrain, placing, ghost, 
       <Forest terrainMesh={terrainMesh} />
       <Shelter position={[SHELTER_POS[0], shelterY, SHELTER_POS[1]]} />
       <Ice position={LAKE_POS} radius={LAKE_RADIUS} />
+      <CaveSystem plateOccupancy={plateOccupancy} />
       <Houses houses={houses} terrainMesh={terrainMesh} />
       {placing && <PlacementGhost terrainMesh={terrainMesh} ghost={ghost} />}
       <Me onMove={onMove} terrainMesh={terrainMesh} appearance={appearance} />
@@ -513,7 +630,23 @@ export default function Scene({ nickname, appearance, onOpenHouse }) {
   const [terrainMesh, setTerrainMesh] = useState(null);
   const [placing, setPlacing] = useState(false);
   const [ghost, setGhost] = useState({ x: 0, z: 0, rotY: 0, style: "base" });
+  const [caveViewpoint, setCaveViewpoint] = useState(null);
+  const [followOverride, setFollowOverride] = useState(false);
+  const [debugText, setDebugText] = useState("");
+  const [plateOccupancy, setPlateOccupancy] = useState({});
   const controlsRef = useRef();
+  const lastCoopEmitAt = useRef(0);
+
+  // shortcut: remove this effect + the debug readout below once the cave overview viewpoint in
+  // Cave.jsx is tuned to taste.
+  useEffect(() => {
+    const id = setInterval(() => {
+      setDebugText(
+        `x:${camDebug.x.toFixed(2)} y:${camDebug.y.toFixed(2)} z:${camDebug.z.toFixed(2)} yaw:${camDebug.yaw.toFixed(3)} pitch:${camDebug.pitch.toFixed(3)}`
+      );
+    }, 200);
+    return () => clearInterval(id);
+  }, []);
 
   useEffect(() => {
     socket.emit("join", { nickname, appearance });
@@ -553,6 +686,19 @@ export default function Scene({ nickname, appearance, onOpenHouse }) {
       })
     );
 
+    // Covers both the co-op payout and (once built) the chest/mining rewards — all three go
+    // through the same server-side grantCaveReward, so one handler covers all of them.
+    socket.on("cave:reward", ({ already, stored, itemType, coop }) => {
+      if (already) return; // silent — the player already knows they just tried an on-cooldown thing
+      if (!itemType) return;
+      const label = coop ? "협동 보상으로" : "동굴에서";
+      alert(
+        stored
+          ? `${label} ${itemType} 아이템을 발견해서 집에 보관했어요!`
+          : `${label} ${itemType} 아이템을 발견했지만, 보관할 집이 없어요. 집을 먼저 지어보세요!`
+      );
+    });
+
     const unbind = bindMovementKeys();
 
     return () => {
@@ -565,9 +711,18 @@ export default function Scene({ nickname, appearance, onOpenHouse }) {
       socket.off("house:placed");
       socket.off("house:place-rejected");
       socket.off("house:removed");
+      socket.off("cave:reward");
       unbind();
     };
   }, [nickname]);
+
+  // othersRef mirrors the others state into a ref so the polling loop below can read a fresh
+  // value every tick without needing to tear down/recreate its setInterval on every single
+  // position update broadcast from other players (which would reset its 300ms cadence constantly).
+  const othersRef = useRef(others);
+  useEffect(() => {
+    othersRef.current = others;
+  }, [others]);
 
   // Polls localPlayerPos (a plain mutable object, updated every frame inside the canvas) against
   // known house positions so the "들어가기" prompt can live outside the Canvas as normal DOM.
@@ -582,9 +737,50 @@ export default function Scene({ nickname, appearance, onOpenHouse }) {
         }
       }
       setNearbyHouse(found);
+
+      const vp = findCaveViewpointAt(p.x, p.z);
+      setCaveViewpoint((prev) => {
+        if (vp === prev) return prev;
+        if (!vp) setFollowOverride(false); // reset so the next room entered defaults to overview
+        return vp;
+      });
+
+      // Co-op plates: whoever (self or another player) is within a plate's radius "occupies" it.
+      // Two plates held by two *different* nicknames at once fires the attempt — server dedupes
+      // via its own cooldown, so it's fine if both players' clients notice this at the same time.
+      if (caveCoopPlates.length) {
+        const occ = {};
+        for (const plate of caveCoopPlates) {
+          if (Math.hypot(plate.x - p.x, plate.z - p.z) < plate.radius) {
+            occ[plate.id] = nickname;
+            continue;
+          }
+          for (const other of Object.values(othersRef.current)) {
+            if (Math.hypot(plate.x - other.x, plate.z - other.z) < plate.radius) {
+              occ[plate.id] = other.nickname;
+              break;
+            }
+          }
+        }
+        setPlateOccupancy(occ);
+
+        const byCave = {};
+        for (const plate of caveCoopPlates) (byCave[plate.caveId] ??= []).push(plate.id);
+        for (const [caveId, plateIds] of Object.entries(byCave)) {
+          const nicks = plateIds.map((id) => occ[id]).filter(Boolean);
+          const distinct = new Set(nicks);
+          if (nicks.length === plateIds.length && distinct.size === plateIds.length) {
+            const now = Date.now();
+            if (now - lastCoopEmitAt.current > 4000) {
+              lastCoopEmitAt.current = now;
+              socket.emit("cave:coop", { nicknames: [...distinct], gateId: `${caveId}-gate` });
+            }
+          }
+        }
+      }
     }, 300);
     return () => clearInterval(id);
-  }, [houses]);
+  }, [houses, nickname]);
 
   const sendChat = () => {
     if (!chatInput.trim()) return;
@@ -664,6 +860,7 @@ export default function Scene({ nickname, appearance, onOpenHouse }) {
 
   return (
     <div className="scene-wrap">
+      <PuzzleOverlay nickname={nickname} />
       <Canvas shadows camera={{ position: [0, 6, 8], fov: 60, far: 6000 }}>
         <GradientSky top="#8fa7bd" bottom="#eef2f5" />
         <ambientLight intensity={0.65} color="#dce8f5" />
@@ -692,18 +889,22 @@ export default function Scene({ nickname, appearance, onOpenHouse }) {
             ghost={ghost}
             onGhostMove={(x, z) => setGhost((g) => ({ ...g, x, z }))}
             onConfirmPlacement={confirmPlacement}
+            plateOccupancy={plateOccupancy}
           />
         </Suspense>
         <CameraRig controlsRef={controlsRef} />
         <OrbitControls
           ref={controlsRef}
+          enabled={!(caveViewpoint && !followOverride)}
           enablePan={false}
           maxPolarAngle={Math.PI - 0.1}
           minDistance={3}
           maxDistance={1000}
         />
-        <CameraGroundClamp terrainMesh={terrainMesh} />
+        <CameraTerrainCollision terrainMesh={terrainMesh} controlsRef={controlsRef} />
         <CameraHouseClamp />
+        {caveViewpoint && !followOverride && <CaveOverviewCamera viewpoint={caveViewpoint} />}
+        <CamDebugCapture />
         <EffectComposer>
           <Bloom luminanceThreshold={0.4} intensity={0.4} mipmapBlur />
           <Vignette eskil={false} offset={0.2} darkness={0.5} />
@@ -718,6 +919,18 @@ export default function Scene({ nickname, appearance, onOpenHouse }) {
         <button className="house-btn" onClick={startPlacing} disabled={placing}>
           여기에 집 짓기
         </button>
+        {caveViewpoint && (
+          <button className="house-btn" onClick={() => setFollowOverride((v) => !v)}>
+            {followOverride ? "전체 보기" : "내 시점으로 보기"}
+          </button>
+        )}
+        {caveViewpoint && followOverride && (
+          <div style={{ color: "#fff", fontSize: 12, fontFamily: "monospace" }}>{debugText}</div>
+        )}
+        {/* shortcut: temporary debug readout for the co-op plate bug, remove once fixed */}
+        <div style={{ color: "#fff", fontSize: 12, fontFamily: "monospace" }}>
+          plates: {JSON.stringify(plateOccupancy)}
+        </div>
       </div>
 
       {placing && (

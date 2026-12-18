@@ -142,4 +142,86 @@ export function pushOutOfHouses(x, z) {
 }
 
 // Spawn point is doubled along with the 2x terrain scale, near the shelter.
-export const localPlayerPos = { x: 80, y: 0, z: 10, rotY: 0 };
+// TEMP: spawn moved into cave-east's passage, just outside the co-op gate/plates, to test them
+// with two browser tabs — revert to { x: 80, y: 0, z: 10, rotY: 0 } once done reviewing.
+export const localPlayerPos = { x: 486.63, y: 0, z: -280.15, rotY: -0.349 };
+
+// Caves are real holes carved into terrain.glb (see Cave.jsx), but a vertical raycast still can't
+// find their floor: the tunnel runs *into* the side of a mountain, so straight down from above hits
+// the peak's rock far overhead long before it would reach the hollow floor inside. These zones
+// (populated by Cave.jsx on mount) override the terrain raycast with a known flat floor/ceiling
+// whenever the player is standing inside one.
+//
+// Deliberately NOT using the rotY/toLocal rectangle convention the house colliders use above:
+// toLocal's rotation handedness is mirrored from three.js's own (a documented house-collider quirk
+// that happens to cancel out there because houses are built with a matching mirrored rotY). Caves
+// have no such paired "visual" rotY to cancel it against, so a zone here instead carries its own
+// explicit, already-normalized forward/right axis vectors and we project onto them directly with
+// dot products — unambiguous, no rotation-sign guessing.
+export const caveZones = []; // { x, z, fwdX, fwdZ, rightX, rightZ, halfW, halfD, floorY, ceilingY }
+export const caveWallColliders = []; // thin rectangles for the dug-out walls; the mouth is left open
+
+function insideCaveRect(c, x, z) {
+  const dx = x - c.x;
+  const dz = z - c.z;
+  const depth = dx * c.fwdX + dz * c.fwdZ;
+  const lateral = dx * c.rightX + dz * c.rightZ;
+  return Math.abs(lateral) < c.halfW && Math.abs(depth) < c.halfD;
+}
+
+export function caveFloorHeightAt(x, z) {
+  for (const c of caveZones) {
+    if (insideCaveRect(c, x, z)) return c.floorY;
+  }
+  return null;
+}
+
+// Co-op pressure plates (populated by Cave.jsx on mount, same pattern as caveZones). Each needs
+// a *different* player standing on it at the same time — occupancy is checked outside the Canvas
+// in Scene.jsx's existing position-polling loop (it already has both localPlayerPos and others).
+export const caveCoopPlates = []; // { id, caveId, x, z, radius }
+
+// One-way wards sealing a cave's room off from its passage (populated by Cave.jsx; .closed is
+// flipped by its own tick, driven by the server's cave:gate-open broadcast). Only blocks moving
+// *deeper* in — someone already past it can always walk back out, even while closed, so closing
+// never permanently traps anyone who doesn't go back in.
+export const caveGates = []; // { id, x, z, fwdX, fwdZ, rightX, rightZ, halfW, halfD, closed }
+
+export function blockedByClosedGate(oldX, oldZ, newX, newZ) {
+  for (const g of caveGates) {
+    if (!g.closed) continue;
+    const odx = oldX - g.x;
+    const odz = oldZ - g.z;
+    const ndx = newX - g.x;
+    const ndz = newZ - g.z;
+    const oldDepth = odx * g.fwdX + odz * g.fwdZ;
+    const newDepth = ndx * g.fwdX + ndz * g.fwdZ;
+    if (newDepth <= oldDepth) continue; // moving toward the entrance (or sideways) — always allowed
+    const lateral = ndx * g.rightX + ndz * g.rightZ;
+    if (Math.abs(lateral) < g.halfW && Math.abs(newDepth) < g.halfD) return true;
+  }
+  return false;
+}
+
+// Zones for rooms big enough to want a fixed "see the whole room" overview camera (see
+// Cave.jsx) carry a .viewpoint. Narrow passages don't set one, so walking through a cave's
+// entrance tunnel keeps the normal follow camera right up until the room itself.
+export function findCaveViewpointAt(x, z) {
+  for (const c of caveZones) {
+    if (c.viewpoint && insideCaveRect(c, x, z)) return c.viewpoint;
+  }
+  return null;
+}
+
+// Drop-in replacement for groundHeightAt that also accounts for cave interiors.
+export function effectiveGroundHeightAt(terrainMesh, x, z) {
+  const caveY = caveFloorHeightAt(x, z);
+  return caveY !== null ? caveY : groundHeightAt(terrainMesh, x, z);
+}
+
+export function blockedByCaveWalls(x, z) {
+  for (const c of caveWallColliders) {
+    if (insideCaveRect(c, x, z)) return true;
+  }
+  return false;
+}
