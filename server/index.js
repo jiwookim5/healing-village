@@ -155,18 +155,12 @@ let coopReadyAt = 0; // global — only one co-op payout can happen at a time, s
 
 // --- chest -> jigsaw puzzle gate: opening a chest no longer pays out directly. It instead starts
 // (or resumes) a 2-player jigsaw puzzle hosted on the separately-deployed jigsaw-puzzle Worker,
-// paired to whichever two nicknames most recently worked the cave's co-op button together. The
-// chest only actually grants its reward once that puzzle session reports back solved.
-const PUZZLE_API = process.env.PUZZLE_API_BASE || "https://jigsaw-puzzle-api.kimjiwoo8684.workers.dev";
+// paired to whichever two nicknames most recently worked the cave's co-op button together. Which
+// picture they solve is left to them (the embedded puzzle shows its own gallery/picker) — this
+// server only needs to hand both of them the same roomId. The chest only actually grants its
+// reward once that puzzle session reports back solved.
 const caveParties = {}; // caveId -> { nicknames: [a, b], ts } — set by the co-op button, read by the chest
-const puzzleRooms = {}; // chestId -> { roomId, imageId, nicknames }, cleared once solved
-
-async function pickRandomPuzzleImage() {
-  const res = await fetch(`${PUZZLE_API}/api/images`);
-  const images = await res.json();
-  if (!images.length) return null;
-  return images[Math.floor(Math.random() * images.length)].id;
-}
+const puzzleRooms = {}; // chestId -> { roomId, nicknames }, cleared once solved
 
 io.on("connection", (socket) => {
   socket.on("join", ({ nickname, appearance }) => {
@@ -233,7 +227,7 @@ io.on("connection", (socket) => {
     io.emit("chat", { id: socket.id, nickname: player.nickname, text, cave });
   });
 
-  socket.on("cave:open-chest", async ({ chestId }) => {
+  socket.on("cave:open-chest", ({ chestId }) => {
     const player = players[socket.id];
     if (!player || !chestId) return;
     const key = `${chestId}:${todayKey()}`;
@@ -257,25 +251,14 @@ io.on("connection", (socket) => {
         socket.emit("cave:puzzle-need-party", { chestId });
         return;
       }
-      try {
-        const imageId = await pickRandomPuzzleImage();
-        console.log(`[chest] picked imageId=${imageId}`);
-        if (!imageId) {
-          socket.emit("cave:puzzle-need-party", { chestId, noImages: true });
-          return;
-        }
-        room = { roomId: `${chestId}-${Date.now()}`, imageId, nicknames: party.nicknames };
-        puzzleRooms[chestId] = room;
-      } catch (err) {
-        console.error("[chest] pickRandomPuzzleImage failed:", err);
-        return;
-      }
+      room = { roomId: `${chestId}-${Date.now()}`, nicknames: party.nicknames };
+      puzzleRooms[chestId] = room;
     }
     console.log(`[chest] room=${JSON.stringify(room)}`);
 
     for (const nickname of room.nicknames) {
       const targetId = Object.keys(players).find((id) => players[id].nickname === nickname);
-      if (targetId) io.to(targetId).emit("cave:puzzle-start", { chestId, roomId: room.roomId, imageId: room.imageId });
+      if (targetId) io.to(targetId).emit("cave:puzzle-start", { chestId, roomId: room.roomId });
     }
   });
 

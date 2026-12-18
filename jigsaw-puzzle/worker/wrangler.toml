@@ -1,0 +1,16 @@
+name = "jigsaw-puzzle-api"
+main = "src/index.js"
+compatibility_date = "2024-11-01"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "jigsaw-puzzle"
+database_id = "6fca3692-70a3-4cfb-82ae-03630109d552"
+
+[[durable_objects.bindings]]
+name = "SESSION"
+class_name = "PuzzleSession"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["PuzzleSession"]

@@ -7,17 +7,11 @@ import { socket } from "./socket";
 const PUZZLE_URL = "https://jigsaw-puzzle.kimjiwoo8684.workers.dev";
 
 export default function PuzzleOverlay({ nickname }) {
-  const [session, setSession] = useState(null); // { chestId, roomId, imageId }
+  const [session, setSession] = useState(null); // { chestId, roomId }
 
   useEffect(() => {
     const onStart = (s) => setSession(s);
-    const onNeedParty = ({ noImages }) => {
-      alert(
-        noImages
-          ? "아직 퍼즐 그림이 하나도 없어요. 먼저 퍼즐 게임에서 그림을 추가해주세요."
-          : "이 보물상자는 협동 장치를 먼저 함께 작동시켜야 열 수 있어요."
-      );
-    };
+    const onNeedParty = () => alert("이 보물상자는 협동 장치를 먼저 함께 작동시켜야 열 수 있어요.");
     socket.on("cave:puzzle-start", onStart);
     socket.on("cave:puzzle-need-party", onNeedParty);
     return () => {
@@ -39,7 +33,7 @@ export default function PuzzleOverlay({ nickname }) {
 
   if (!session) return null;
 
-  const src = `${PUZZLE_URL}/?embed=1&nickname=${encodeURIComponent(nickname)}&imageId=${session.imageId}&roomId=${encodeURIComponent(session.roomId)}`;
+  const src = `${PUZZLE_URL}/?embed=1&nickname=${encodeURIComponent(nickname)}&roomId=${encodeURIComponent(session.roomId)}`;
 
   return (
     <div

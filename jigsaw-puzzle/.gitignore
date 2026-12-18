@@ -1,0 +1,18 @@
+node_modules
+dist
+dist-ssr
+*.local
+*.log
+.DS_Store
+
+# wrangler
+.wrangler
+.dev.vars*
+!.dev.vars.example
+
+# env files (may contain secrets/deployment-specific URLs)
+.env*
+!.env.example
+
+# old standalone server's sqlite db (superseded by the Cloudflare D1 worker)
+server/data.db
