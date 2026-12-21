@@ -1,6 +1,6 @@
 # healing-village 진행 상황 정리 (세션 인계 문서)
 
-마지막 업데이트: 2026-12-18. 이전 세션(2026-12-14) 이후 진행된 작업을 이어서 기록함 (기존 내용은 그대로 두고 아래에 새 섹션 추가).
+마지막 업데이트: 2026-12-21. 이전 세션(2026-12-14) 이후 진행된 작업을 이어서 기록함 (기존 내용은 그대로 두고 아래에 새 섹션 추가). 2026-12-18~21 세션 내용은 "E. 협동 미니게임 + jigsaw-puzzle 연동" 섹션 참고.
 
 ## 게임 컨셉
 - 동물의 숲 느낌의 힐링 게임. 친구들끼리 만나서 캐릭터로 돌아다니며 채팅.
@@ -111,6 +111,54 @@ export const CAVES = [
   설치 후 새 셸 열어야 PATH에 잡힘. 그 다음 `unity auth login`으로 로그인.
 - 이걸 왜 설치했는지(= `unity-client` 폴더를 본격적으로 작업할 계획인지, 아니면 다른 이유인지)는 다음 세션에서 사용자에게 확인할 것 — 이번 세션엔 설치만 하고 실제 Unity 작업은 아직 안 들어감.
 
+### E. 협동 미니게임(결계/버튼/보물상자) 완성 + jigsaw-puzzle 직소 퍼즐 연동 (2026-12-18~21 세션)
+
+**지금 상태: 보물상자 → 그림 선택 → 2인 직소 퍼즐 완성 → 보상까지 엔드투엔드로 동작 확인됨.**
+
+#### 전체 그림
+- cave-east의 협동 버튼 2개를 동시에 밟으면 결계(gate)가 1분간 열리는 기존 기믹은 그대로 유지.
+- **보물상자를 클릭하면 더 이상 바로 보상을 주지 않고**, 별도로 배포된 `jigsaw-puzzle` 프로젝트(완전히 독립된 Cloudflare Workers/D1/Durable Objects 앱)의 퍼즐 세션을 iframe으로 띄움. 둘이 각자 그림을 고르면(먼저 고른 쪽 그림으로 자동 통일) 절반씩 나눠 맞추고, 둘 다 완성해야 `grantCaveReward`가 실행됨.
+- `jigsaw-puzzle`은 처음엔 완전히 독립된 standalone 프로젝트(`/Users/jiwoo/Desktop/jigsaw-puzzle`)로 시작했다가, 이번 세션 마지막에 **`healing-village` 저장소 안의 `jigsaw-puzzle/` 서브폴더로 합쳐짐** (git push 완료). `~/Desktop/jigsaw-puzzle`에 남아있는 별도 git 저장소(로컬에만 존재, origin 없음)는 이제 안 써도 되는 잔여물 — 정리 여부는 사용자 판단.
+
+#### jigsaw-puzzle 배포 현황 (살아있는 배포, 그대로 운영 중)
+- **플레이용 URL (친구에게 공유 가능)**: `https://jigsaw-puzzle.kimjiwoo8684.workers.dev`
+- **백엔드 API/WebSocket**: `https://jigsaw-puzzle-api.kimjiwoo8684.workers.dev`
+- Cloudflare 계정: workers.dev 서브도메인 `kimjiwoo8684`. D1 데이터베이스 이름 `jigsaw-puzzle` (id `6fca3692-70a3-4cfb-82ae-03630109d552`), `worker/wrangler.toml`에 바인딩돼 있음.
+- 배포 명령 (수정 후 다시 올릴 때):
+  ```bash
+  cd jigsaw-puzzle/worker && npx wrangler deploy                 # 백엔드
+  cd jigsaw-puzzle/client && npm run build && npx wrangler pages deploy dist --project-name=jigsaw-puzzle   # 프론트엔드
+  ```
+- DB 스키마를 바꿀 때는 `jigsaw-puzzle/worker/migrations/000N_*.sql` 파일을 추가하고 `npx wrangler d1 execute jigsaw-puzzle --remote --file=./migrations/000N_*.sql`로 적용.
+
+#### 아키텍처 요점
+- Durable Object(`PuzzleSession`, `worker/src/session.js`)는 **세션별 실시간 WebSocket 릴레이 전용** — 매칭/CRUD 로직은 전부 평범한 Worker `fetch` 핸들러가 D1을 직접 쿼리(`worker/src/index.js`). DO 인스턴스 자체는 상태를 거의 안 들고 있음(연결된 소켓 레퍼런스만), 영속 데이터는 전부 D1.
+- 세션 매칭 방식이 두 갈래로 나뉨:
+  - **갤러리 매칭** (`/api/pick`, 독립 실행 시): 같은 `image_id`를 고른 서로 다른 닉네임 2명을 자동으로 짝지음.
+  - **동굴 전용 매칭** (`/api/cave-pick`, healing-village 임베드 시): healing-village 서버가 만든 고유 `roomId`로 짝을 지음 — 어떤 그림인지는 상관없이 같은 roomId면 무조건 같은 세션.
+  - 이 둘은 `sessions.room_id` 컬럼으로 구분됨 (`room_id IS NULL`이면 갤러리 세션). **한때 이 구분이 빠져있어서 갤러리 플레이어가 동굴 전용 세션에 잘못 끼어드는 버그가 있었음 — 지금은 수정됨.**
+- healing-village iframe 임베드: `?embed=1&nickname=...&roomId=...` 쿼리로 들어가면 닉네임 입력은 건너뛰고, **그림 갤러리(선택 화면)는 그대로 보여줌** — 둘 중 먼저 고른 사람의 그림으로 세션이 결정되고, 나중에 들어온 쪽은 자기가 고른 그림이 달라도 서버가 알려주는 실제 세션의 그림으로 자동 전환됨 (`PuzzleGame.jsx`의 `resolvedImage`).
+
+#### 이번 세션에 찾아 고친 실제 버그들 (전부 수정 완료)
+1. **`/api/cave-pick`에 레이스 컨디션** — 두 플레이어가 거의 동시에 들어오면 "세션 있는지 확인 → 없으면 생성"이 각자 따로 실행돼서 둘 다 별도 세션을 만들어버림(영원히 "파트너 기다리는 중"). `INSERT ... ON CONFLICT(room_id) DO UPDATE ... WHERE` 원자적 upsert로 수정 (`room_id`에 UNIQUE 인덱스 필요 — partial index는 D1에서 ON CONFLICT 대상으로 안 먹혀서 그냥 plain UNIQUE로 변경, NULL은 UNIQUE 제약에서 어차피 중복 취급 안 됨).
+2. **`headbreaker`(퍼즐 엔진) 진행상황 복원 버그** — `canvas.puzzle = Puzzle.import(dump)`처럼 getter-only 프로퍼티에 대입하려다 strict mode에서 조용히 throw, 화면이 완전히 빈 채로 나옴. `canvas.renderPuzzle(Puzzle.import(dump))`가 맞는 API. 이 버그 때문에 "사진 보기 후 돌아가기"와 "친구 퍼즐 보기"가 둘 다 깨져 있었음 — 둘 다 같은 코드 경로라 한 번에 고쳐짐.
+3. **본인 쪽 "정답" 알림이 아예 없었음** — 기존엔 파트너가 완성했을 때만 보여줬음. `mySolved` 상태 추가해서 `🎉 정답이에요!` 배너 추가.
+4. **갤러리/동굴 세션 혼선** (위 아키텍처 항목 참고) — `room_id IS NULL` 조건 추가로 분리.
+5. **빈 배경 드래그 시 퍼즐 보드 전체가 패닝되던 문제** — `Canvas({ fixed: true })`로 고침 (조각 개별 드래그는 영향 없음).
+- **검증 방법**: Playwright로 실제 브라우저 2개를 띄워서 닉네임 2개 → 그림 선택 → 실제 마우스 드래그로 조각 연결 → `connected`/`valid`/정답 배너/파트너 알림까지 전부 확인함 (스크립트는 세션 스크래치패드에 있었고 임시 디버그 훅 `window.__hbCanvas`는 테스트 후 코드에서 제거함).
+
+#### ⚠️ 되돌려야 할 임시(TEMP) 코드 — 다음 세션에서 꼭 처리
+- **`server/index.js`의 `cave:open-chest` 핸들러**: 지금은 협동 버튼을 안 거쳐도 "현재 접속 중인 아무 2명"으로 자동 매칭하도록 임시로 뚫어놨음 (주석 `// TEMP (testing only...)`). 원래는 협동 버튼으로 연 `caveParties[caveId]`가 있어야만 퍼즐이 시작돼야 함 — 테스트 다 끝나면 이 TEMP 분기 지우고 주석 처리해둔 원래 줄(`const party = caveParties[caveId];`)로 되돌릴 것.
+- 같은 핸들러에 디버그용 `console.log("[chest] ...")`들이 남아있음 — 정리할지 결정.
+- **`jigsaw-puzzle/client/src/PuzzleBoard.jsx`**: 조각 수가 테스트용으로 `horizontalPieces = 2, verticalPieces = 1`로 줄어있음 (주석 `// TEMP (testing only — revert to 7/7 once done)`). 원래 `7, 7`로 되돌리고 jigsaw-puzzle 클라이언트 재배포 필요.
+- (이전부터 남아있던 것) `client/src/world.js`의 `SPEED`가 `14`(원래 `4`), `localPlayerPos`가 테스트용 동굴 입구 앞 좌표로 가 있음(원래 `{x:80,y:0,z:10,rotY:0}`) — 여전히 미해결.
+- D1 `jigsaw-puzzle` 테이블에 이번 세션 테스트하면서 쌓인 테스트 세션/이미지(차트 스크린샷 같은 테스트용 그림 포함)가 많음 — 운영 전에 정리하면 좋음.
+
+#### 로컬 개발 서버 실행 상태 (세션 종료 시점 기준, 새 세션에서는 다시 켜야 함)
+- healing-village server: `cd server && npm start` (포트 3001). 서버는 **코드 바뀌면 수동 재시작 필요** (nodemon 없음) — 특히 `cave:*` 관련 코드 고치고 테스트할 땐 꼭 재시작할 것.
+- healing-village client: `cd client && npm run dev` (포트 5173, Vite라 HMR로 자동 반영됨).
+- jigsaw-puzzle은 로컬 실행이 아니라 **위에 적힌 Cloudflare 배포 URL을 그대로 씀** — 로컬 서버 띄울 필요 없음.
+
 ---
 
 ## 알려진 이슈 / 메모 (누적)
@@ -133,7 +181,7 @@ export const CAVES = [
 
 ### Phase 3 — 새 구조물 필요
 5. **케이블카**
-6. ~~동굴 탐험~~ → **완료함 (이번 세션). "씬 전환 패턴" 대신 지형에 실제로 터널을 뚫는 방식으로 구현됨 — 위 "C. 동굴 시스템" 참고.** 다음 단계는 north/south 아치 적용 여부 결정 + 동굴 안쪽 콘텐츠(보물상자, 장식 등) 추가 검토.
+6. ~~동굴 탐험~~ → **완료함. 지형에 실제로 터널을 뚫고(C 섹션), 협동 버튼+보물상자+직소 퍼즐 연동까지 끝남(E 섹션).** 남은 건: north/south 아치 적용 여부 결정, 위 E 섹션의 TEMP 코드 원복, D1 테스트 데이터 정리.
 
 ### Phase 4 — 가장 큰 작업
 7. **집 꾸미기** — UI는 이번 세션에 크게 개선됨(사이드바). 백엔드 저장은 이미 있음. 가구/벽장식 종류 더 늘리는 건 계속 확장 가능.
